@@ -61,11 +61,7 @@
     const addDays = (s, n) => { const d = new Date(s + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return isoUTC(d); };
     const today = localDay(Date.now());
 
-    // Cache: { at: ISO time of last fetch, prs: { id: [created_at, merged_at] } }.
-    // Later loads only ask for PRs updated since `at`, so reloads cost 1-2 requests.
-    const CACHE = `prs-cache-${AUTHOR}-${token() ? "auth" : "anon"}`;
-    const cache = JSON.parse(localStorage.getItem(CACHE) || "null") || { at: null, prs: {} };
-    let range = 90, chart, fetched = 0;
+    let opened = new Map(), merged = new Map(), range = 90, chart, fetched = 0;
 
     async function search(q, page) {
       const headers = { Accept: "application/vnd.github+json" };
@@ -83,16 +79,21 @@
     }
 
     // Search returns at most 1000 results per query, so split date windows until each fits.
-    async function fetchWindow(field, start, end) {
+    async function fetchWindow(start, end) {
       for (let page = 1; ; page++) {
-        const data = await search(`author:${AUTHOR} is:pr ${field}:${start}..${end}`, page);
+        const data = await search(`author:${AUTHOR} is:pr created:${start}..${end}`, page);
         if (page === 1 && data.total_count > 1000) {
           const days = (new Date(end) - new Date(start)) / 864e5;
           const mid = addDays(start, Math.floor(days / 2));
-          await fetchWindow(field, start, mid);
-          return fetchWindow(field, addDays(mid, 1), end);
+          await fetchWindow(start, mid);
+          return fetchWindow(addDays(mid, 1), end);
         }
-        for (const pr of data.items) cache.prs[pr.id] = [pr.created_at, pr.pull_request?.merged_at || null];
+        for (const pr of data.items) {
+          const o = localDay(pr.created_at);
+          opened.set(o, (opened.get(o) || 0) + 1);
+          const m = pr.pull_request?.merged_at;
+          if (m) merged.set(localDay(m), (merged.get(localDay(m)) || 0) + 1);
+        }
         fetched += data.items.length;
         $("status").textContent = `Loading… ${fetched} PRs`;
         render();
@@ -101,11 +102,6 @@
     }
 
     function render() {
-      const opened = new Map(), merged = new Map();
-      for (const [c, m] of Object.values(cache.prs)) {
-        opened.set(localDay(c), (opened.get(localDay(c)) || 0) + 1);
-        if (m) merged.set(localDay(m), (merged.get(localDay(m)) || 0) + 1);
-      }
       const start = range ? addDays(today, -(range - 1)) : START;
       const labels = [], o = [], m = [];
       for (let d = start; d <= today; d = addDays(d, 1)) {
@@ -143,14 +139,9 @@
     $("clear").onclick = () => { localStorage.removeItem(KEY); location.reload(); };
 
     render();
-    const startedAt = new Date().toISOString();
-    // Incremental: anything opened or merged since the last fetch has updated_at >= last fetch (1-day overlap for safety).
-    (cache.at ? fetchWindow("updated", addDays(cache.at.slice(0, 10), -1), today) : fetchWindow("created", START, today))
+    fetchWindow(START, today)
       .then(() => {
-        cache.at = startedAt;
-        localStorage.setItem(CACHE, JSON.stringify(cache));
-        render();
-        $("status").textContent = `@${AUTHOR} · ${Object.keys(cache.prs).length} PRs · ${token() ? "public + private" : "public repos only"} · live from GitHub, updated ${new Date().toLocaleTimeString()}`;
+        $("status").textContent = `@${AUTHOR} · ${fetched} PRs · ${token() ? "public + private" : "public repos only"} · live from GitHub`;
       })
       .catch(e => { $("status").textContent = e.message; });
   </script>
