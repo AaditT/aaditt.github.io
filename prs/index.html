@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PRs · Aadit Trivedi</title>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Sans+Pro:wght@300;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    body { font-family: "Source Sans Pro", sans-serif; max-width: 1000px; margin: 40px auto; padding: 0 20px; color: #222; }
+    h1 { font-weight: 600; margin-bottom: 4px; }
+    .muted { color: #777; font-size: 14px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
+    .stats { display: flex; gap: 32px; margin: 20px 0; }
+    .stat b { display: block; font-size: 28px; }
+    button, input { border: 1px solid #ccc; background: #fff; padding: 4px 12px; border-radius: 4px; font: inherit; }
+    button { cursor: pointer; }
+    .ranges button.on { background: #1565c0; color: #fff; border-color: #1565c0; }
+    a { color: #1565c0; text-decoration: none; }
+    details { margin-top: 12px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <a href="/">← home</a>
+  <h1>Pull requests, day by day</h1>
+  <div class="muted" id="status">Loading…</div>
+
+  <div class="row ranges">
+    <button data-d="30">30d</button>
+    <button data-d="90" class="on">90d</button>
+    <button data-d="365">1y</button>
+    <button data-d="0">All</button>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="s-open">–</b>opened</div>
+    <div class="stat"><b id="s-merged">–</b>merged</div>
+    <div class="stat"><b id="s-avg">–</b>merged / active day</div>
+  </div>
+  <canvas id="chart" height="110"></canvas>
+
+  <details>
+    <summary>Include private repos</summary>
+    <p class="muted">Paste a GitHub token (classic, <code>repo</code> scope, SSO-authorized for your orgs).
+      It stays in this browser's localStorage and is only sent to api.github.com.</p>
+    <div class="row">
+      <input id="token" type="password" placeholder="ghp_…" size="40" />
+      <button id="save">Save</button>
+      <button id="clear">Clear</button>
+    </div>
+  </details>
+
+  <script>
+    const AUTHOR = "AaditT";
+    const START = "2018-01-01";
+    const KEY = "prs-gh-token";
+    const $ = id => document.getElementById(id);
+    const token = () => localStorage.getItem(KEY);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const localDay = ts => { const d = new Date(ts); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
+    const isoUTC = d => d.toISOString().slice(0, 10);
+    const addDays = (s, n) => { const d = new Date(s + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return isoUTC(d); };
+    const today = localDay(Date.now());
+
+    let opened = new Map(), merged = new Map(), range = 90, chart, fetched = 0;
+
+    async function search(q, page) {
+      const headers = { Accept: "application/vnd.github+json" };
+      if (token()) headers.Authorization = `Bearer ${token()}`;
+      const url = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&per_page=100&page=${page}`;
+      for (let attempt = 0; ; attempt++) {
+        const r = await fetch(url, { headers });
+        if (r.ok) return r.json();
+        if (![403, 429].includes(r.status) || attempt === 5) throw new Error(`GitHub ${r.status}: ${(await r.json()).message}`);
+        const reset = +r.headers.get("x-ratelimit-reset");
+        const wait = reset ? Math.max(reset * 1000 - Date.now(), 1000) : 60000;
+        $("status").textContent = `Rate limited, resuming in ${Math.ceil(wait / 1000)}s… (${fetched} PRs so far)`;
+        await sleep(wait + 500);
+      }
+    }
+
+    // Search returns at most 1000 results per query, so split date windows until each fits.
+    async function fetchWindow(start, end) {
+      for (let page = 1; ; page++) {
+        const data = await search(`author:${AUTHOR} is:pr created:${start}..${end}`, page);
+        if (page === 1 && data.total_count > 1000) {
+          const days = (new Date(end) - new Date(start)) / 864e5;
+          const mid = addDays(start, Math.floor(days / 2));
+          await fetchWindow(start, mid);
+          return fetchWindow(addDays(mid, 1), end);
+        }
+        for (const pr of data.items) {
+          const o = localDay(pr.created_at);
+          opened.set(o, (opened.get(o) || 0) + 1);
+          const m = pr.pull_request?.merged_at;
+          if (m) merged.set(localDay(m), (merged.get(localDay(m)) || 0) + 1);
+        }
+        fetched += data.items.length;
+        $("status").textContent = `Loading… ${fetched} PRs`;
+        render();
+        if (data.items.length < 100) return;
+      }
+    }
+
+    function render() {
+      const start = range ? addDays(today, -(range - 1)) : START;
+      const labels = [], o = [], m = [];
+      for (let d = start; d <= today; d = addDays(d, 1)) {
+        labels.push(d); o.push(opened.get(d) || 0); m.push(merged.get(d) || 0);
+      }
+      const sum = a => a.reduce((x, y) => x + y, 0);
+      const active = m.filter(Boolean).length;
+      $("s-open").textContent = sum(o);
+      $("s-merged").textContent = sum(m);
+      $("s-avg").textContent = active ? (sum(m) / active).toFixed(1) : "0";
+
+      const datasets = [
+        { label: "Opened", data: o, backgroundColor: "#90caf9" },
+        { label: "Merged", data: m, backgroundColor: "#1565c0" },
+      ];
+      if (chart) { chart.data.labels = labels; chart.data.datasets = datasets; chart.update("none"); return; }
+      chart = new Chart($("chart"), {
+        type: "bar",
+        data: { labels, datasets },
+        options: {
+          animation: false,
+          interaction: { mode: "index", intersect: false },
+          scales: { x: { ticks: { maxTicksLimit: 12 } }, y: { beginAtZero: true, ticks: { precision: 0 } } },
+        },
+      });
+    }
+
+    document.querySelectorAll(".ranges button").forEach(b => b.onclick = () => {
+      document.querySelectorAll(".ranges button").forEach(x => x.classList.remove("on"));
+      b.classList.add("on");
+      range = +b.dataset.d;
+      render();
+    });
+    $("save").onclick = () => { localStorage.setItem(KEY, $("token").value.trim()); location.reload(); };
+    $("clear").onclick = () => { localStorage.removeItem(KEY); location.reload(); };
+
+    render();
+    fetchWindow(START, today)
+      .then(() => {
+        $("status").textContent = `@${AUTHOR} · ${fetched} PRs · ${token() ? "public + private" : "public repos only"} · live from GitHub`;
+      })
+      .catch(e => { $("status").textContent = e.message; });
+  </script>
+</body>
+</html>
